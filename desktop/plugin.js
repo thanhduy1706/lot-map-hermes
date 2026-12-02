@@ -42,27 +42,80 @@ function filterQuotaProviders(data, hidden=[], shown=null) {
  const excluded=new Set(hidden)
  return {...data,providers:Object.fromEntries(Object.entries(data.providers||{}).filter(([id])=>Array.isArray(shown)?shown.includes(id):!excluded.has(id)))}
 }
+// Cache dates must be real, timezone-qualified ISO dates, not Date.parse coercions.
+function quotaTimestamp(value) {
+  if (typeof value !== 'string') return NaN
+  const match = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value)
+  if (!match) return NaN
+  const time = /T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(value)
+  if (!time || Number(time[1])>23 || Number(time[2])>59 || Number(time[3]||0)>59) return NaN
+  const [, year, month, day] = match
+  const calendar = new Date(`${year}-${month}-${day}T00:00:00Z`)
+  if (calendar.getUTCFullYear() !== Number(year) || calendar.getUTCMonth() + 1 !== Number(month) || calendar.getUTCDate() !== Number(day)) return NaN
+  return Date.parse(value)
+}
+function filterQuotaAccounts(data, selected = null) {
+  if (!data || typeof data !== 'object' || !Array.isArray(selected)) return data
+  const keys = new Set(selected)
+  const accounts = (data.accounts || []).filter(account => keys.has(account.key))
+  return {...data, accounts, windows: accounts.flatMap(account => account.windows)}
+}
 function structuredQuota(data, now = Date.now(), thresholds = quotaThresholds()) {
-  const fetched = Date.parse(data?.fetched_at)
-  const stale = !Number.isFinite(fetched) || now - fetched > 30 * 60_000 || fetched > now + 60_000
-  const windows = []
-  for (const [id, provider] of Object.entries(data?.providers || {}).slice(0, 30)) {
-    if (!provider || typeof provider !== 'object') continue
-    const accounts = Array.isArray(provider?.accounts) ? provider.accounts : [provider]
-    for (const record of accounts.slice(0, 20)) {
-      if (!record || typeof record !== 'object') continue
-      for (const w of (Array.isArray(record?.windows) ? record.windows : []).slice(0, 20)) {
-        if (!w || typeof w !== 'object') continue
-        const reset = Date.parse(w.reset_at), expired = Number.isFinite(reset) && reset <= now
-        const used = finiteQuota(w.used_percent) && w.used_percent >= 0 && w.used_percent <= 100 ? w.used_percent : null
-        const unavailable = !!record.unavailable_reason || !!provider.unavailable_reason
-        windows.push({ provider: String(`${provider.label || id}${record !== provider ? ` · ${record?.label || 'Account'}` : ''}`).slice(0,120), label: String(w.label || 'Window').slice(0,80), used, remaining: used === null ? null : 100 - used, reset: Number.isFinite(reset) ? reset : null, stale: stale || expired || unavailable,
-          level: stale || expired || unavailable || used === null ? 'unknown' : used >= thresholds.critical ? 'critical' : used >= thresholds.warn ? 'warning' : 'normal' })
-      }
-      if (record?.unavailable_reason || provider?.unavailable_reason) windows.push({provider:String(`${provider.label || id}${record !== provider ? ` · ${record?.label || 'Account'}` : ''}`).slice(0,120),label:'Unavailable',used:null,remaining:null,reset:null,stale:true,level:'unknown'})
+  const fetched = quotaTimestamp(data?.fetched_at)
+  const outOfDate = timestamp => !Number.isFinite(timestamp) || now - timestamp > 30 * 60_000 || timestamp > now + 60_000
+  const stale = outOfDate(fetched)
+  const recordStale = record => record && Object.hasOwn(record, 'fetched_at') && outOfDate(quotaTimestamp(record.fetched_at))
+  const entries = Object.entries(data?.providers || {}).slice(0, 100)
+  const records = [], byKey = new Map()
+  const sourceId = record => [record?.account_id, record?.accountId, record?.id, record?.key].find(v => (typeof v === 'string' && v.length) || finiteQuota(v))
+  const text = (value, fallback) => typeof value === 'string' && value ? value.slice(0, 120) : fallback
+  for (const [id, provider] of entries) {
+    if (!provider || typeof provider !== 'object' || Array.isArray(provider)) continue
+    const providerId = typeof provider.provider_id === 'string' && provider.provider_id ? provider.provider_id : id.split(':')[0]
+    const parent = entries.find(([key]) => key === providerId)?.[1]
+    const providerLabel = text(parent?.label, providerId)
+    const children = Array.isArray(provider.accounts) ? provider.accounts : null
+    if (children?.length) {
+      children.slice(0, 20).forEach((record, index) => {
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return
+        const identity = sourceId(record)
+        records.push({key: `${providerId}:${identity ?? `account-${index + 1}`}`, providerId, providerLabel: text(provider.label, providerId), label: text(record.label, 'Account'), record, parent: provider, nested: true, identityVerified: identity !== undefined})
+      })
+    } else {
+      const identity = sourceId(provider)
+      const key = id.includes(':') ? id : identity !== undefined ? `${providerId}:${identity}` : id
+      records.push({key, providerId, providerLabel: id === providerId ? text(provider.label, providerId) : providerLabel, label: text(provider.account_label || provider.label, providerId), record: provider, parent: null, nested: false, identityVerified: true})
     }
   }
-  return { fetchedAt: Number.isFinite(fetched) ? fetched : null, stale, windows }
+  // A provider-level summary is not an additional account when child records exist.
+  for (const item of records) {
+    if (item.key === item.providerId && records.some(other => other.providerId === item.providerId && other.key !== item.key)) continue
+    // Nested and flattened snapshots of one source account are alternatives, not sums.
+    if (!byKey.has(item.key) || item.nested) byKey.set(item.key, item)
+  }
+  const accounts = []
+  for (const item of byKey.values()) {
+    const {key, providerId, providerLabel, label, record, parent} = item
+    const provider = item.nested ? `${providerLabel} · ${label}`.slice(0,120) : text(record.label, providerId)
+    const unavailable = !!record.unavailable_reason
+    const accountStale = stale || !!recordStale(parent) || !!recordStale(record) || unavailable
+    const windows = []
+    for (const w of (Array.isArray(record.windows) ? record.windows : []).slice(0, 20)) {
+      if (!w || typeof w !== 'object' || Array.isArray(w)) continue
+      const reset = quotaTimestamp(w.reset_at), expired = Number.isFinite(reset) && reset <= now
+      const invalidReset = w.reset_at !== undefined && w.reset_at !== null && !Number.isFinite(reset)
+      const used = finiteQuota(w.used_percent) && w.used_percent >= 0 && w.used_percent <= 100 ? w.used_percent : null
+      const windowLabel = text(w.label, 'Window').slice(0,80)
+      const kindText = String(w.kind || w.type || w.id || windowLabel).toLowerCase().replace(/[_-]+/g, ' ')
+      const kind = /\bsession\b|\b(?:5|five)\s*(?:h|hours?)\b/.test(kindText) ? 'session' : /\bweek(?:ly)?\b|\b(?:7|seven)\s*(?:d|days?)\b/.test(kindText) ? 'weekly' : 'other'
+      const windowStale = accountStale || expired || invalidReset || !!recordStale(w) || !!w.unavailable_reason
+      windows.push({accountKey: key, providerId, accountLabel: label, kind, provider, label: windowLabel, used, remaining: used === null ? null : 100 - used, reset: Number.isFinite(reset) ? reset : null, stale: windowStale,
+        level: windowStale || used === null ? 'unknown' : used >= thresholds.critical ? 'critical' : used >= thresholds.warn ? 'warning' : 'normal'})
+    }
+    if (unavailable) windows.push({accountKey:key, providerId, accountLabel:label, kind:'other', provider, label:'Unavailable', used:null, remaining:null, reset:null, stale:true, level:'unknown'})
+    accounts.push({key, providerId, label, providerLabel, identityVerified:item.identityVerified, windows, stale: accountStale || !windows.length, hasStaleWindows: windows.some(w => w.stale)})
+  }
+  return { fetchedAt: Number.isFinite(fetched) ? fetched : null, stale, windows: accounts.flatMap(account => account.windows), accounts }
 }
 function quotaResetInfo(reset, now = Date.now(), timeZone) {
   if (typeof reset !== 'number' || !Number.isFinite(reset)) return { at: 'Reset time not reported', countdown: 'Countdown unavailable', expired: false }
@@ -170,14 +223,16 @@ const PROVIDER_THEMES = {'openai':'emerald','openai-codex':'emerald','anthropic'
 function resolveMapTheme(settings,provider) { if(settings.themeMode==='manual')return settings.palette;const id=String(provider||'').toLowerCase();return Object.hasOwn(settings.providerThemes||{},id)?settings.providerThemes[id]:Object.hasOwn(PROVIDER_THEMES,id)?PROVIDER_THEMES[id]:'obsidian' }
 function recolorMap(svg,name) { const keys=['ground','raised','line','spoke','bone','ash','dim','accent','hot','red','mem','memHot','trail'];const colors=name==='paper'?['#f5f2ea','#ffffff','#cfc9bc','#e3ded2','#1f2228','#5f6570','#8b909a','#b8762a','#8f560f','#c5402b','#1c8c81','#136a62','#9c978b']:['#0a0c11','#12151c','#272c36','#1a1e27','#ebe6dc','#9ba1ab','#6b7280','#e1ac6e','#f0c595','#e8654f','#62c7ba','#a5e6dc','#ebe6dd'];const to={...themePalette(name)};to.spoke=to.line;to.memHot=to.mem;to.trail=to.bone;return svg.replace(/#[0-9a-fA-F]{6}/g,c=>{const i=colors.indexOf(c.toLowerCase());return i>=0?to[keys[i]]:c}) }
 
-const DEFAULT_SETTINGS = {version:1,quotaProviderMode:'all',quotaShownProviders:[],quotaHiddenProviders:[],showMap:true,showQuota:true,showStatus:true,showHeaderTitle:true,showLiveStatus:true,showExpandButton:true,showInputTokens:true,showOutputTokens:true,showCost:true,showContext:true,showToolStats:true,showSlowTools:true,showClearButton:true,showActivityHeading:true,showActivityFilters:true,showActivityIcons:true,showActivityStation:true,showActivityDuration:true,showQuotaBar:true,showQuotaReset:true,showQuotaCountdown:true,showQuotaIcons:true,fontSize:12,mapWidth:560,activityRows:20,cornerRadius:7,fontFamily:'mono',themeMode:'auto',palette:'obsidian',providerThemes:{},motion:'auto',density:'compact',showUsage:true,showActivity:true,quotaCacheEnabled:false,quotaWarn:80,quotaCritical:95}
+const DEFAULT_SETTINGS = {version:1,quotaLayout:'cards',quotaAccountMode:'all',quotaShownAccounts:[],quotaPrivateLabels:false,quotaSearch:'',quotaWindowFilter:'all',quotaStatusFilter:'all',quotaSort:'name',quotaProviderMode:'all',quotaShownProviders:[],quotaHiddenProviders:[],showMap:true,showQuota:true,showStatus:true,showHeaderTitle:true,showLiveStatus:true,showExpandButton:true,showInputTokens:true,showOutputTokens:true,showCost:true,showContext:true,showToolStats:true,showSlowTools:true,showClearButton:true,showActivityHeading:true,showActivityFilters:true,showActivityIcons:true,showActivityStation:true,showActivityDuration:true,showQuotaBar:true,showQuotaReset:true,showQuotaCountdown:true,showQuotaIcons:true,fontSize:12,mapWidth:560,activityRows:20,cornerRadius:7,fontFamily:'mono',themeMode:'auto',palette:'obsidian',providerThemes:{},motion:'auto',density:'compact',showUsage:true,showActivity:true,quotaCacheEnabled:false,quotaWarn:80,quotaCritical:95}
 function normalizeSettings(raw={}) {
- const s={...DEFAULT_SETTINGS,providerThemes:{},quotaHiddenProviders:[],quotaShownProviders:[]};if(!raw||typeof raw!=='object')return s
- for(const [k,values] of Object.entries({quotaProviderMode:['all','custom'],themeMode:['auto','manual'],palette:THEME_NAMES,motion:['auto','reduced','off'],density:['compact','comfortable'],fontFamily:['mono','system']}))if(values.includes(raw[k]))s[k]=raw[k]
+ const s={...DEFAULT_SETTINGS,providerThemes:{},quotaHiddenProviders:[],quotaShownProviders:[],quotaShownAccounts:[]};if(!raw||typeof raw!=='object')return s
+ for(const [k,values] of Object.entries({quotaLayout:['cards','compact','comparison'],quotaAccountMode:['all','custom'],quotaWindowFilter:['all','session','weekly'],quotaStatusFilter:['all','warning','unknown'],quotaSort:['name','remaining','reset'],quotaProviderMode:['all','custom'],themeMode:['auto','manual'],palette:THEME_NAMES,motion:['auto','reduced','off'],density:['compact','comfortable'],fontFamily:['mono','system']}))if(values.includes(raw[k]))s[k]=raw[k]
  for(const k of Object.keys(DEFAULT_SETTINGS).filter(k=>typeof DEFAULT_SETTINGS[k]==='boolean'))if(typeof raw[k]==='boolean')s[k]=raw[k]
  for(const [key,min,max] of [['fontSize',10,18],['mapWidth',240,900],['activityRows',3,80],['cornerRadius',0,20]])if(typeof raw[key]==='number'&&Number.isFinite(raw[key]))s[key]=Math.round(Math.max(min,Math.min(max,raw[key])))
  if(Array.isArray(raw.quotaHiddenProviders))s.quotaHiddenProviders=[...new Set(raw.quotaHiddenProviders.filter(x=>typeof x==='string'&&x.length>0&&x.length<=160))].slice(0,100)
  if(Array.isArray(raw.quotaShownProviders))s.quotaShownProviders=[...new Set(raw.quotaShownProviders.filter(x=>typeof x==='string'&&x.length>0&&x.length<=160))].slice(0,100)
+ if(Array.isArray(raw.quotaShownAccounts))s.quotaShownAccounts=[...new Set(raw.quotaShownAccounts.filter(x=>typeof x==='string'&&x.length>0&&x.length<=300))].slice(0,100)
+ if(typeof raw.quotaSearch==='string')s.quotaSearch=raw.quotaSearch.slice(0,120)
  const t=quotaThresholds(raw.quotaWarn,raw.quotaCritical);s.quotaWarn=t.warn;s.quotaCritical=t.critical
  for(const [key,value] of Object.entries(raw.providerThemes||{}).slice(0,40))if(!['__proto__','constructor','prototype'].includes(key)&&/^[a-z0-9:_-]{1,60}$/.test(key)&&THEME_NAMES.includes(value))s.providerThemes[key]=value
  return s
@@ -187,7 +242,170 @@ function loadMapSettings(store) {const v=store?.get('settings',null);if(v&&v.ver
 function motionMode(setting,reduced,visible) {return !visible||setting==='off'?'off':setting==='reduced'||reduced?'reduced':'full'}
 function mapSignature(board,palette,motion) {return JSON.stringify([board,palette,motion])}
 function stableMap(previous,key,render) {return previous?.key===key?previous:{key,svg:render()}}
-const MAP_CSS = `.lot-map-ui div,.lot-map-ui section,.lot-map-ui details,.lot-map-ui summary,.lot-map-ui span,.lot-map-ui label{font-size:inherit!important}.lot-map-ui{font-size:var(--map-font-size)}.lot-map-ui button,.lot-map-ui select,.lot-map-ui input,.lot-map-ui section,.lot-map-ui details{border-radius:var(--map-radius)!important}.lot-map-ui{transition:background-color .2s ease,color .2s ease}.lot-map-ui progress::-webkit-progress-value{transition:width .3s ease}.lot-map-ui progress::-moz-progress-bar{transition:width .3s ease}.lot-map-ui button,.lot-map-ui input,.lot-map-ui select{font:inherit}.lot-map-ui button{transition:color .18s ease,border-color .18s ease,background-color .18s ease}.lot-map-ui button:hover{filter:brightness(1.12)}.lot-map-ui button:focus-visible,.lot-map-ui input:focus-visible,.lot-map-ui select:focus-visible{outline:2px solid currentColor;outline-offset:2px}.lot-map-ui progress{accent-color:var(--map-accent)}.lot-map-ui[data-motion="off"] *, .lot-map-ui[data-motion="reduced"] *{animation:none!important;transition:none!important}@media(prefers-reduced-motion:reduce){.lot-map-ui *{animation:none!important;transition:none!important}}`
+const MAP_CSS = `@keyframes lm-breathe{0%,100%{opacity:.65}50%{opacity:1}}.lot-map-ui .lm-live-dot{animation:lm-breathe 2s ease-in-out infinite}.lot-map-ui progress{appearance:none;-webkit-appearance:none;border:0;background:rgba(128,140,160,.18);border-radius:20px;overflow:hidden}.lot-map-ui progress::-webkit-progress-bar{background:rgba(128,140,160,.18)}.lot-map-ui progress::-webkit-progress-value{background:var(--quota-tone,var(--map-accent))}.lot-map-ui progress::-moz-progress-bar{background:var(--quota-tone,var(--map-accent))}.lm-settings-grid{grid-template-columns:minmax(0,1fr)}.lm-settings-grid[data-tab="controls"]>.lm-settings-preview{display:none}.lm-settings-grid[data-tab="preview"]>.lm-settings-controls{display:none}@container(min-width:700px){.lm-settings-grid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.lm-settings-grid[data-tab]>.lm-settings-controls,.lm-settings-grid[data-tab]>.lm-settings-preview{display:block}.lm-settings-tabs{display:none!important}}.lot-map-ui .lm-settings-preview{font-size:var(--map-font-size)}.lot-map-ui details>summary{user-select:none}.lot-map-ui .lm-quota-row{transition:border-color .2s ease,background-color .2s ease}.lot-map-ui .lm-quota-row:hover{filter:brightness(1.05)}.lot-map-ui{line-height:1.45}.lot-map-ui *{box-sizing:border-box}.lot-map-ui input,.lot-map-ui select{max-width:100%}.lot-map-ui{font-size:var(--map-font-size)}.lot-map-ui button,.lot-map-ui select,.lot-map-ui input,.lot-map-ui section,.lot-map-ui details{border-radius:var(--map-radius)!important}.lot-map-ui{transition:background-color .2s ease,color .2s ease}.lot-map-ui progress::-webkit-progress-value{transition:width .3s ease}.lot-map-ui progress::-moz-progress-bar{transition:width .3s ease}.lot-map-ui button,.lot-map-ui input,.lot-map-ui select{font:inherit}.lot-map-ui button{transition:color .18s ease,border-color .18s ease,background-color .18s ease}.lot-map-ui button:hover{filter:brightness(1.12)}.lot-map-ui button:focus-visible,.lot-map-ui input:focus-visible,.lot-map-ui select:focus-visible{outline:2px solid currentColor;outline-offset:2px}.lot-map-ui progress{accent-color:var(--map-accent)}.lot-map-ui[data-motion="off"] *, .lot-map-ui[data-motion="reduced"] *{animation:none!important;transition:none!important}@media(prefers-reduced-motion:reduce){.lot-map-ui *{animation:none!important;transition:none!important}}`
+
+// Pure account quota presentation. JSX runtime and quotaGlance are bundle globals.
+function quotaStatusColor(C,level,current){return level==='critical'?C.red:level==='warning'?(C.ground==='#f5f2ea'?'#986021':'#e9b46b'):current?C.mem:C.ash}
+function visibleQuotaAccounts(data, settings = {}, now = Date.now()) {
+  const search = String(settings.quotaSearch || '').trim().toLowerCase()
+  const shown = new Set(Array.isArray(settings.quotaShownAccounts) ? settings.quotaShownAccounts : [])
+  const accounts = (Array.isArray(data?.accounts) ? data.accounts : []).filter(a => a && typeof a === 'object')
+  const duplicateLabels=new Map();for(const a of accounts){const label=String(a.label||'Account');duplicateLabels.set(label,(duplicateLabels.get(label)||0)+1)}
+  const seenLabels=new Map()
+  const result = accounts.map((account, index) => {
+    const base=String(account.label||'Account');const number=(seenLabels.get(base)||0)+1;seenLabels.set(base,number)
+    const windows = (Array.isArray(account.windows) ? account.windows : []).filter(w => w && typeof w === 'object').map(w => ({...w, stale: !!(data?.stale || data?.error || data?.sourceError || account.stale || account.error || account.unavailable_reason || w.stale)}))
+    return {...account, windows, quotaDisplayLabel: settings.quotaPrivateLabels ? `Account ${index + 1}` : `${base}${duplicateLabels.get(base)>1?` (${number})`:''}`}
+  }).filter(account => {
+    if (settings.quotaAccountMode === 'custom' && (account.identityVerified === false || !shown.has(account.key))) return false
+    if (search && ![account.quotaDisplayLabel, account.providerLabel, account.providerId].some(x => String(x || '').toLowerCase().includes(search))) return false
+    return true
+  }).flatMap(account => {
+    const windows = account.windows.filter(w => {
+      if (['session', 'weekly'].includes(settings.quotaWindowFilter) && w.kind !== settings.quotaWindowFilter) return false
+      const g = quotaGlance(w, now)
+      if (settings.quotaStatusFilter === 'warning') return g.current && ['warning', 'critical'].includes(g.level)
+      if (settings.quotaStatusFilter === 'unknown') return !g.current || g.level === 'unknown'
+      return true
+    })
+    const keepEmpty = !account.windows.length && !['session', 'weekly'].includes(settings.quotaWindowFilter) && settings.quotaStatusFilter !== 'warning'
+    return windows.length || keepEmpty ? [{...account, windows}] : []
+  })
+  const name = (a, b) => a.quotaDisplayLabel.localeCompare(b.quotaDisplayLabel) || String(a.key || '').localeCompare(String(b.key || ''))
+  const metric = a => {
+    const values = a.windows.filter(w => quotaGlance(w, now).current).map(w => settings.quotaSort === 'reset' ? w.reset : w.remaining).filter(v => typeof v === 'number' && Number.isFinite(v) && (settings.quotaSort !== 'reset' || v > now))
+    return values.length ? Math.min(...values) : Infinity
+  }
+  return result.sort((a, b) => ['remaining', 'reset'].includes(settings.quotaSort) ? (metric(a) - metric(b) || name(a, b)) : name(a, b))
+}
+function AccountQuotaView({data, C = {}, settings = {}, now = Date.now(), timeZone, preview = false}) {
+  if (settings.showQuota === false && !preview) return null
+  const layout = ['compact', 'comparison'].includes(settings.quotaLayout) ? settings.quotaLayout : 'cards'
+  const accounts = visibleQuotaAccounts(data, settings, now)
+  const comparison = layout === 'comparison', compact = layout === 'compact'
+  const showReset = settings.showQuotaReset !== false, showCountdown = settings.showQuotaCountdown !== false
+  const showIcons = settings.showQuotaIcons !== false, showBar = settings.showQuotaBar !== false
+  const wrap = {minWidth: 0, maxWidth: '100%', overflowWrap: 'anywhere', boxSizing: 'border-box'}
+  const muted = {...wrap, color: C.ash, fontSize: 11}
+  const note = message => jsx('div', {role: 'status', style: {...muted, padding: '8px 0'}, children: message})
+  const icon = value => showIcons ? jsx('span', {'aria-hidden': true, children: value}) : null
+  const columns = `minmax(0,1.1fr) minmax(0,.8fr)${showReset ? ' minmax(0,1.2fr)' : ''}${showCountdown ? ' minmax(0,.7fr)' : ''}`
+  const grid = {...wrap, display: 'grid', gridTemplateColumns: columns, gap: 8, alignItems: 'center'}
+  const cell = (children, title, extra = {}) => jsx('div', {role: comparison ? 'cell' : undefined, title, style: {...wrap, ...extra}, children})
+  const accountNodes = accounts.map((account, index) => {
+    const provider = String(account.providerLabel || account.providerId || 'Quota source')
+    const sourceTitle = `Source: ${provider} · ${account.quotaDisplayLabel}`
+    const stale = data?.stale || account.stale || account.error || account.unavailable_reason
+    const windows = account.windows.slice().sort((a,b) => {
+      const rank = w => w.kind === 'session' ? 0 : w.kind === 'weekly' ? 1 : 2
+      return rank(a) - rank(b)
+    })
+    const identityNote=account.identityVerified===false?'Identity unverified (source index)':''
+    const header = jsxs('div', {style: {...wrap, display: 'flex', flexWrap: 'wrap', gap: '4px 8px', alignItems: 'baseline'}, children: [
+      jsx('strong', {style: {...wrap, fontSize: 12, color: C.bone}, children: account.quotaDisplayLabel}),
+      jsx('span', {style: muted, children: provider}),
+      stale ? jsx('span', {style: {...muted, color: C.accent}, children: 'Stale / unknown'}) : null,
+      identityNote?jsx('span',{style:muted,children:identityNote}):null,
+      account.error || account.unavailable_reason ? jsx('span', {style: muted, children: 'Source unavailable'}) : null
+    ]})
+    const rows = windows.map((window, windowIndex) => {
+      const g = quotaGlance(window, now, timeZone)
+      const kind = window.kind === 'session' ? 'Session' : window.kind === 'weekly' ? 'Weekly' : String(window.label || 'Other')
+      const tone = quotaStatusColor(C,g.level,g.current)
+      const title = `${sourceTitle}. ${String(window.label || kind)}. ${g.title}`
+      const status = window.stale ? 'Stale / unknown' : !g.current || g.level === 'unknown' ? 'Unknown' : g.level === 'critical' ? 'Critical' : g.level === 'warning' ? 'Warning' : ''
+      const label = jsxs('span', {style: {...wrap, display: 'inline-flex', gap: 5, alignItems: 'baseline'}, children: [icon(window.kind === 'weekly' ? '▦' : window.kind === 'session' ? '◷' : '◉'), jsx('span', {children: kind})]})
+      const percentage = jsxs('span', {style: {...wrap, color: tone, fontVariantNumeric: 'tabular-nums'}, children: [icon(g.level === 'critical' ? '⚠' : g.level === 'warning' ? '◔' : '◉'), ' ', jsx('strong', {children: g.remaining}), comparison ? null : jsx('span', {style: {fontSize: 10}, children: ' left'})]})
+      const bar = showBar && g.current ? jsx('progress', {max: 100, value: Math.max(0, Math.min(100, window.remaining)), 'aria-label': `${account.quotaDisplayLabel} ${kind} remaining quota percent`, style: {...wrap, display: 'block', width: '100%', height: compact ? 3 : 4, accentColor: tone, '--quota-tone':tone, marginTop: 5}}) : null
+      const timing = jsxs('span', {style: {...muted, display: 'inline-flex', flexWrap: 'wrap', gap: '4px 10px', fontVariantNumeric: 'tabular-nums'}, children: [
+        showReset ? jsxs('span', {style: wrap, title: `Reset: ${g.title}`, children: [icon('↻'), ' ', g.reset]}) : null,
+        showCountdown ? jsxs('span', {style: wrap, title: 'Time until reset', children: [icon('◷'), ' ', g.countdown]}) : null
+      ]})
+      if (comparison) return jsxs('div', {role: 'row', title, className:'lm-quota-row', style: {...grid, borderTop: `1px solid ${C.line}`, padding: '7px 0', fontSize: 11}, children: [
+        cell(jsxs('div', {children: [label, status ? jsx('div', {style: muted, children: status}) : null]})),
+        cell(jsxs('div', {children: [percentage, bar]}), 'Remaining quota'),
+        showReset ? cell(g.reset, `Reset: ${g.title}`, {color: C.ash, fontVariantNumeric: 'tabular-nums'}) : null,
+        showCountdown ? cell(g.countdown, 'Time until reset', {color: C.ash, fontVariantNumeric: 'tabular-nums'}) : null
+      ]}, windowIndex)
+      return jsxs('div', {title, className:'lm-quota-row', style: {...wrap, borderTop: `1px solid ${C.line}`, paddingTop: compact ? 6 : 9, marginTop: compact ? 6 : 9}, children: [
+        jsxs('div', {style: {...wrap, display: 'flex', flexWrap: 'wrap', gap: '4px 8px', justifyContent: 'space-between', alignItems: 'baseline', fontSize: 12}, children: [label, percentage]}),
+        bar,
+        jsxs('div', {style: {...wrap, display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '4px 8px', marginTop: 4}, children: [timing, status ? jsx('span', {style: muted, children: status}) : null]})
+      ]}, windowIndex)
+    })
+    const children = comparison ? [
+      jsx('div', {role: 'row', children: jsx('div', {role: 'cell', 'aria-colspan': 2 + Number(showReset) + Number(showCountdown), style: {...wrap, padding: '10px 0 6px'}, children: header})}),
+      ...(rows.length ? rows : [jsx('div', {role: 'row', children: jsx('div', {role: 'cell', 'aria-colspan': 2 + Number(showReset) + Number(showCountdown), children: note('No quota windows reported.')})})])
+    ] : [header, ...(rows.length ? rows : [note('No quota windows reported.')])]
+    return jsxs('div', {role: comparison ? 'rowgroup' : undefined, title: sourceTitle, style: comparison ? wrap : {...wrap, padding: compact ? '8px 0' : 12, border: compact ? undefined : `1px solid ${C.line}`, borderBottom: compact ? `1px solid ${C.line}` : undefined, borderRadius: compact ? 0 : 7, background: compact ? undefined : C.raised}, children}, settings.quotaPrivateLabels ? index : account.key || index)
+  })
+  const tableHeader = comparison ? jsx('div', {role: 'rowgroup', children: jsxs('div', {role: 'row', style: {...grid, ...muted, paddingBottom: 6}, children: [
+    jsx('div', {role: 'columnheader', children: 'Window'}), jsx('div', {role: 'columnheader', children: 'Remaining'}),
+    showReset ? jsx('div', {role: 'columnheader', children: 'Reset (24h)'}) : null,
+    showCountdown ? jsx('div', {role: 'columnheader', children: 'In'}) : null
+  ]})}) : null
+  return jsxs('div', {'data-quota-layout': layout, style: {...wrap, color: C.bone}, children: [
+    preview ? note('Synthetic preview') : null,
+    data?.error || data?.sourceError || (Array.isArray(data?.errors) && data.errors.length) ? note('Source unavailable. Cached quota may be unconfirmed.') : null,
+    data?.stale ? note('Stale / unknown quota. Awaiting fresh source data.') : null,
+    !accounts.length ? note(!data ? 'Quota source unavailable.' : !Array.isArray(data.accounts) || !data.accounts.length ? 'No quota accounts reported.' : 'No accounts match these filters.') : jsxs('div', {role: comparison ? 'table' : undefined, 'aria-label': comparison ? 'Account quota comparison' : undefined, style: layout === 'cards' ? {...wrap, display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(min(100%,240px),1fr))', gap: 10} : wrap, children: [tableHeader, ...accountNodes]})
+  ]})
+}
+
+// Settings owns a full plugin pane, never a fixed overlay above Hermes.
+function settingsNodeText(node) {
+ if(node==null)return '';if(typeof node==='string'||typeof node==='number')return String(node)
+ if(Array.isArray(node))return node.map(settingsNodeText).join(' ')
+ return settingsNodeText(node.props?.children)
+}
+function settingsSearchTree(node, search) {
+ const q=String(search||'').trim().toLowerCase();if(!q)return node
+ const children=(Array.isArray(node.props?.children)?node.props.children:[node.props?.children]).filter(Boolean)
+ const matching=children.filter(child=>settingsNodeText(child).toLowerCase().includes(q))
+ return jsx(node.type||node.tag,{...node.props,children:matching.length?matching:jsx('p',{role:'status',children:'No matching settings.'})})
+}
+const SETTINGS_GROUPS={
+ appearance:['themeMode','palette','providerThemes','fontFamily','fontSize','density','cornerRadius','mapWidth','motion'],
+ quota:['quotaLayout','quotaAccountMode','quotaShownAccounts','quotaProviderMode','quotaShownProviders','quotaHiddenProviders','quotaSearch','quotaWindowFilter','quotaStatusFilter','quotaSort','quotaPrivateLabels','quotaWarn','quotaCritical','showQuotaBar','showQuotaReset','showQuotaCountdown','showQuotaIcons'],
+ visibility:['showMap','showQuota','showUsage','showActivity','showStatus','showHeaderTitle','showLiveStatus','showExpandButton','showInputTokens','showOutputTokens','showCost','showContext','showToolStats','showSlowTools','showClearButton','showActivityHeading','showActivityFilters','showActivityIcons','showActivityStation','showActivityDuration']
+}
+function resetSettingsGroup(group){const defaults=normalizeSettings();const keys=SETTINGS_GROUPS[group]||[];saveSettings(Object.fromEntries(keys.map(key=>[key,defaults[key]])))}
+function demoQuotaData(now) {
+ return structuredQuota({fetched_at:new Date(now).toISOString(),providers:{demo:{label:'Demo provider',accounts:[{id:'demo-one',label:'Personal',windows:[{label:'Session',used_percent:36,reset_at:new Date(now+90*60000).toISOString()},{label:'Weekly',used_percent:82,reset_at:new Date(now+2*86400000).toISOString()}]},{id:'demo-two',label:'Workspace',windows:[{label:'Session',used_percent:12,reset_at:new Date(now+3*3600000).toISOString()},{label:'Weekly',used_percent:46,reset_at:new Date(now+5*86400000).toISOString()}]}]}}},now)
+}
+function SettingsPreview({provider}) {
+ const palette=resolveMapTheme(mapSettings,provider),C=themePalette(palette),now=Date.now()
+ // Demo data cannot leak identifiers or persist as real quota. Selection remains visible as a note.
+ const settings={...mapSettings,quotaSearch:'',quotaAccountMode:'all',quotaShownAccounts:[]}
+ const board={entries:[],counts:{},faults:{},model:'Demo model',context:42}
+ return jsxs('div',{'aria-label':'Live settings preview',style:{background:C.ground,color:C.bone,padding:14,border:`1px solid ${C.line}`,borderRadius:mapSettings.cornerRadius,minWidth:0,fontSize:mapSettings.fontSize,fontFamily:mapSettings.fontFamily==='system'?'system-ui,sans-serif':'ui-monospace,monospace'},children:[
+ jsx('div',{style:{fontSize:10,letterSpacing:'.08em',color:C.accent,marginBottom:10},children:'DEMO · SYNTHETIC DATA ONLY'}),
+ jsx('strong',{children:`${palette[0].toUpperCase()+palette.slice(1)} · ${mapSettings.density}`}),
+ jsx('p',{style:{fontSize:11,color:C.ash},children:'Live appearance preview. Account selections use demo accounts here and do not affect real quota.'}),
+ mapSettings.showQuota?jsx(AccountQuotaView,{data:demoQuotaData(now),C,settings,now,preview:true}):jsx('p',{children:'Quota hidden'}),
+ mapSettings.showMap?jsx(MapLayer,{board,palette,motion:mapSettings.motion==='off'?'off':'reduced',expanded:false}):null,
+ mapSettings.showUsage?jsxs('div',{style:{display:'flex',flexWrap:'wrap',gap:8,paddingTop:12},children:[mapSettings.showInputTokens?jsx(Metric,{C,label:'Input tokens',value:'18,400'}):null,mapSettings.showOutputTokens?jsx(Metric,{C,label:'Output tokens',value:'2,300'}):null,mapSettings.showContext?jsx('span',{children:'Context 42% · not quota'}):null]}):null,
+ mapSettings.showActivity?jsx('div',{style:{marginTop:12,padding:8,borderTop:`1px solid ${C.line}`},children:'✓ read_file · 0.3s (demo)'}):null
+ ]})
+}
+function SettingsPanel({C,provider,scope,visible=true,onClose}) {
+ const [tab,setTab]=React.useState('controls'),[search,setSearch]=React.useState(''),close=React.useRef(null)
+ React.useEffect(()=>{close.current?.focus?.()},[])
+ const button={border:`1px solid ${C.line}`,background:C.raised,color:C.bone,padding:'7px 10px',borderRadius:6,cursor:'pointer',fontSize:12}
+ const pane={minHeight:0,minWidth:0,overflowY:'auto',overflowX:'hidden',overscrollBehavior:'contain'}
+ return jsxs('section',{'aria-label':'Lot Map settings',className:'lm-settings-workspace',onKeyDown:e=>{if(e.key==='Escape'){e.stopPropagation?.();onClose()}},style:{height:'100%',minHeight:0,display:'flex',flexDirection:'column',containerType:'inline-size'},children:[
+ jsxs('header',{style:{flexShrink:0,background:C.raised,borderBottom:`1px solid ${C.line}`,padding:12},children:[
+ jsxs('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8},children:[jsx('strong',{style:{fontSize:15},children:'Settings'}),jsx('button',{ref:close,type:'button',style:button,onClick:onClose,'aria-label':'Close settings',children:'✕ Close'})]}),
+ jsx('div',{style:{fontSize:11,color:C.ash,marginTop:6},children:'Saved immediately · preview uses demo data'}),
+ jsx('input',{type:'search','aria-label':'Search settings',placeholder:'Find settings…',value:search,onChange:e=>{setSearch(e.target.value.slice(0,100));setTab('controls')},style:{width:'100%',minWidth:0,boxSizing:'border-box',marginTop:10,padding:8,border:`1px solid ${C.line}`,background:C.ground,color:C.bone,borderRadius:6}}),
+ jsxs('div',{className:'lm-settings-tabs',role:'tablist','aria-label':'Settings workspace',style:{display:'flex',gap:8,marginTop:10},children:['controls','preview'].map(id=>jsx('button',{type:'button',role:'tab','aria-selected':tab===id,'aria-controls':undefined,onClick:()=>setTab(id),style:{...button,borderColor:tab===id?C.accent:C.line},children:id==='controls'?'⚙ Controls':'◉ Preview'},id))})
+ ]}),
+ jsxs('div',{className:'lm-settings-grid','data-tab':tab,style:{flex:1,minHeight:0,minWidth:0,display:'grid'},children:[
+ jsxs('div',{role:'tabpanel','aria-label':'Controls',className:'lm-settings-controls',style:pane,children:[jsx(SettingsControls,{C,provider,scope,visible,onClose,search}),jsxs('div',{style:{padding:16,display:'flex',flexWrap:'wrap',gap:8},children:Object.keys(SETTINGS_GROUPS).map(group=>jsx('button',{type:'button',style:button,onClick:()=>resetSettingsGroup(group),children:`Reset ${group}`},group))})]}),
+ jsx('div',{role:'tabpanel','aria-label':'Preview',className:'lm-settings-preview',style:{...pane,padding:12},children:jsx(SettingsPreview,{provider})})
+ ]})
+ ]})
+}
 
 // Hermes adapter for the original alexeyw/lot-map SVG renderer (MIT).
 // Upstream rendering, geometry, icons, colors, motion and feed folding are bundled above.
@@ -265,13 +483,13 @@ function asBoard(s, model, usage) {
 let storage
 let mapSettings = normalizeSettings()
 function saveSettings(changes) {mapSettings=normalizeSettings({...mapSettings,...changes});storage?.set('settings',mapSettings);emit()}
-function SettingsPanel({C,provider,scope,visible=true,onClose}) {
+function SettingsControls({C,provider,scope,visible=true,onClose,search=''}) {
  const providerCache=useQuery({queryKey:quotaKey(scope,'cache'),queryFn:()=>quotaRequest(host,scope,'cache'),enabled:!!scope&&visible&&mapSettings.quotaCacheEnabled,staleTime:60000,refetchInterval:false,retry:false,placeholderData:undefined,gcTime:60000})
  const providerOptions=quotaProviderOptions(providerCache.data)
  const field={width:'100%',background:C.raised,color:C.bone,border:`1px solid ${C.line}`,borderRadius:6,padding:7,boxSizing:'border-box'}
  const select=(key,title,choices)=>jsxs('label',{style:{display:'block',fontSize:11,marginTop:10},children:[title,jsx('select',{value:mapSettings[key],style:field,onChange:e=>saveSettings({[key]:e.target.value}),children:choices.map(v=>jsx('option',{value:v,children:v},v))})]})
- return jsxs('section',{'aria-label':'Lot Map settings',onKeyDown:e=>{if(e.key==='Escape')onClose()},style:{padding:17,borderBottom:`1px solid ${C.line}`,background:C.raised},children:[
- jsxs('div',{style:{display:'flex',justifyContent:'space-between'},children:[jsx('strong',{children:'Settings'}),jsx('button',{onClick:onClose,style:{...field,width:'auto'},children:'Close',type:'button'})]}),
+ const controls=jsxs('section',{'aria-label':'Settings controls',style:{padding:16,background:C.raised},children:[
+
  select('themeMode','Theme mode',['auto','manual']),select('palette','Manual palette',THEME_NAMES),
  jsx('div',{style:{fontSize:10,marginTop:8,color:C.ash},children:`Provider: ${provider||'unavailable'} · auto fallback: Obsidian`}),
  provider?jsxs('label',{style:{display:'block',fontSize:11,marginTop:8},children:['This provider palette',jsx('select',{style:field,value:mapSettings.providerThemes[provider]||'',onChange:e=>{const next={...mapSettings.providerThemes};if(e.target.value)next[provider]=e.target.value;else delete next[provider];saveSettings({providerThemes:next})},children:[jsx('option',{value:'',children:'Default mapping'}),...THEME_NAMES.map(v=>jsx('option',{value:v,children:v},v))]})]}):null,
@@ -285,11 +503,20 @@ function SettingsPanel({C,provider,scope,visible=true,onClose}) {
  ...mapSettings.quotaShownProviders.filter(id=>!providerOptions.some(x=>x.id===id)).map(id=>jsxs('label',{style:{display:'flex',gap:8,marginTop:8,fontSize:11},children:[jsx('input',{type:'checkbox',checked:true,onChange:()=>saveSettings({quotaShownProviders:mapSettings.quotaShownProviders.filter(x=>x!==id)})}),`${id} (not in current cache)`]},id)),
  jsx('div',{style:{fontSize:10,color:C.ash,marginTop:8},children:`${mapSettings.quotaShownProviders.length} selected`})]}):null,
  !providerOptions.length?jsx('div',{style:{fontSize:10,color:C.ash,marginTop:8},children:providerCache.error?'Cache unavailable. Check the quota plugin.':'No cached providers available yet.'}):null]}):null,
+ select('quotaLayout','Quota layout',['cards','compact','comparison']),
+ select('quotaAccountMode','Show accounts',['all','custom']),
+ select('quotaWindowFilter','Quota windows',['all','session','weekly']),
+ select('quotaStatusFilter','Quota status',['all','warning','unknown']),
+ select('quotaSort','Sort quota',['name','remaining','reset']),
+ jsxs('label',{style:{display:'flex',gap:8,marginTop:10},children:[jsx('input',{type:'checkbox',checked:mapSettings.quotaPrivateLabels,onChange:e=>saveSettings({quotaPrivateLabels:e.target.checked})}),'Hide account labels (privacy)']}),
+ mapSettings.quotaCacheEnabled&&mapSettings.quotaAccountMode==='custom'?jsxs('details',{open:true,children:[jsx('summary',{children:'Select quota accounts'}),...structuredQuota(providerCache.data).accounts.map((account,index)=>jsxs('label',{style:{display:'flex',gap:8,marginTop:8,overflowWrap:'anywhere'},children:[jsx('input',{type:'checkbox',checked:account.identityVerified!==false&&mapSettings.quotaShownAccounts.includes(account.key),disabled:account.identityVerified===false,title:account.identityVerified===false?'Source has no stable account ID; persistent selection is unsafe':undefined,onChange:e=>saveSettings({quotaShownAccounts:e.target.checked?[...mapSettings.quotaShownAccounts,account.key]:mapSettings.quotaShownAccounts.filter(x=>x!==account.key)})}),mapSettings.quotaPrivateLabels?`Account ${index+1}`:account.label]},account.key))]}):null,
+ jsxs('label',{style:{display:'block',marginTop:10},children:['Find quota accounts',jsx('input',{type:'search',value:mapSettings.quotaSearch,style:field,onChange:e=>saveSettings({quotaSearch:e.target.value})})]}),
  select('fontFamily','Font family',['mono','system']),
  ...[['fontSize','Text size',10,18],['mapWidth','Maximum map width',240,900],['activityRows','Activity rows',3,80],['cornerRadius','Corner radius',0,20]].map(([key,label,min,max])=>jsxs('label',{style:{display:'block',marginTop:10,fontSize:11},children:[`${label}: ${mapSettings[key]}`,jsx('input',{type:'range',min,max,value:mapSettings[key],style:{width:'100%'},onChange:e=>saveSettings({[key]:Number(e.target.value)})})]},key)),
  jsxs('div',{style:{display:'flex',gap:6,marginTop:12,flexWrap:'wrap'},children:[['Minimal',{showMap:false,showUsage:false,showActivity:false,showQuota:true,showStatus:true}],['Balanced',{showMap:true,showUsage:true,showActivity:true,showQuota:true,showStatus:true}],['Focus',{showMap:false,showUsage:false,showActivity:true,showQuota:true,showStatus:false}]].map(([label,changes])=>jsx('button',{type:'button',style:{...field,width:'auto'},onClick:()=>saveSettings(changes),children:label},label))}),
  ...['quotaWarn','quotaCritical'].map(key=>jsxs('label',{style:{display:'block',fontSize:11,marginTop:10},children:[key==='quotaWarn'?'Quota warn %':'Quota critical %',jsx('input',{type:'number',min:1,max:100,value:mapSettings[key],style:field,onChange:e=>saveSettings({[key]:Number(e.target.value)})})]},key)),
  jsx('button',{type:'button',style:{...field,marginTop:12},onClick:()=>{mapSettings=normalizeSettings();storage?.set('settings',mapSettings);emit()},children:'Reset settings (not chat or quota data)'})]})
+ return settingsSearchTree(controls,search)
 }
 function MapLayer({board,palette,motion,expanded}) {
  const memo=React.useRef(null),container=React.useRef(null)
@@ -309,28 +536,30 @@ function QuotaPanel({C, scope, visible}) {
   const thresholds = quotaThresholds(warn,critical)
   const live = useQuery({placeholderData:undefined,queryKey:quotaKey(scope,'native'),queryFn:()=>quotaRequest(host,scope,'native'),enabled:!!scope && visible,staleTime:300000,refetchInterval:visible?300000:false,retry:false,gcTime:60000,refetchOnWindowFocus:false})
   const cache = useQuery({placeholderData:undefined,queryKey:quotaKey(scope,'cache'),queryFn:()=>quotaRequest(host,scope,'cache'),enabled:!!scope && visible && cacheEnabled,staleTime:60000,refetchInterval:visible && cacheEnabled?60000:false,retry:false,gcTime:60000,refetchOnWindowFocus:false})
-  const data = cacheEnabled && scope && cache.data ? structuredQuota(filterQuotaProviders(cache.data,mapSettings.quotaHiddenProviders,mapSettings.quotaProviderMode==='custom'?mapSettings.quotaShownProviders:null),clock,thresholds) : null
+  const data = cacheEnabled && scope && cache.data ? {...structuredQuota(filterQuotaProviders(cache.data,mapSettings.quotaHiddenProviders,mapSettings.quotaProviderMode==='custom'?mapSettings.quotaShownProviders:null),clock,thresholds),sourceError:!!cache.error} : null
   const stale = live.data && Date.now()-live.data.receivedAt > 300000
   const button = {border:`1px solid ${C.line}`,borderRadius:5,color:C.ash,background:C.raised,padding:'4px 7px',cursor:'pointer',fontSize:10}
   const note = (text,key) => jsx('div',{style:{fontSize:10,color:C.ash,lineHeight:'16px',marginTop:5},children:text},key)
-  const summary=data?.windows?.filter(w=>!w.stale&&w.used!==null).sort((a,b)=>b.used-a.used)[0]
+  const displayedAccounts=data?visibleQuotaAccounts(data,mapSettings,clock):[]
+  const summary=displayedAccounts.flatMap(a=>a.windows).filter(w=>!w.stale&&w.used!==null).sort((a,b)=>b.used-a.used)[0]
   const glance=quotaGlance(summary,clock,cache.data?.timezone)
-  const tone=glance.level==='critical'?C.red:glance.level==='warning'?C.accent:glance.current?C.mem:C.ash
+  const tone=quotaStatusColor(C,glance.level,glance.current)
   const allProvidersHidden=cacheEnabled&&cache.data&&quotaProviderOptions(cache.data).length>0&&quotaProviderOptions(filterQuotaProviders(cache.data,mapSettings.quotaHiddenProviders,mapSettings.quotaProviderMode==='custom'?mapSettings.quotaShownProviders:null)).length===0
   const unknownLabel=allProvidersHidden?'Hidden':data?.stale||stale?'Stale':cache.error||live.error?'Error':live.isFetching||cache.isFetching?'Loading':'Unknown'
   const chip=(icon,value,label)=>jsxs('span',{title:label,style:{display:'inline-flex',alignItems:'center',gap:5,whiteSpace:'nowrap',fontVariantNumeric:'tabular-nums'},children:[jsx('span',{'aria-hidden':true,style:{opacity:.8,fontSize:12},children:mapSettings.showQuotaIcons?icon:''}),jsx('span',{children:value})]})
   return jsxs('details',{'aria-label':'Account quota',style:{padding:'9px 14px',borderBottom:`1px solid ${C.line}`},children:[
-    jsxs('summary',{'aria-label':summary?glance.title:`Quota ${unknownLabel}`,title:summary?`${summary.provider} · ${summary.label}${data.windows.length>1?' · Multiple windows overview; active account not confirmed':''}. ${glance.title}`:'Open quota details',style:{cursor:'pointer',listStyle:'none',color:tone,fontSize:12},children:[
+    jsxs('summary',{'aria-label':summary?glance.title:`Quota ${unknownLabel}`,title:summary?`${mapSettings.quotaPrivateLabels?summary.providerId:summary.provider} · ${summary.label}${data.windows.length>1?' · Multiple windows overview; active account not confirmed':''}. ${glance.title}`:'Open quota details',style:{cursor:'pointer',listStyle:'none',color:tone,fontSize:12},children:[
       jsxs('span',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,flexWrap:'wrap'},children:[
         jsxs('span',{style:{display:'inline-flex',alignItems:'center',gap:6},children:[jsx('span',{'aria-hidden':true,children:mapSettings.showQuotaIcons?(glance.level==='critical'?'⚠':glance.level==='warning'?'◔':'◉'):''}),jsx('strong',{style:{fontSize:16,letterSpacing:'-.03em'},children:summary?glance.remaining:unknownLabel}),jsx('span',{style:{fontSize:10,color:C.ash},children:summary?'left':'quota'}),data?.windows.length>1?jsx('span',{title:'Highest usage window in this overview',style:{fontSize:9,color:C.ash},children:'Σ'}):null]}),
         jsxs('span',{style:{display:'inline-flex',gap:12,alignItems:'center',color:C.ash,fontSize:11},children:[mapSettings.showQuotaReset?chip('↻',glance.reset,'Reset time; full date and timezone in details'):null,mapSettings.showQuotaCountdown?chip('◷',glance.countdown,'Time until reset'):null,jsx('span',{'aria-hidden':true,style:{fontSize:9,opacity:.7},children:'⌄'})]})
       ]}),
-      mapSettings.showQuotaBar&&summary?jsx('progress',{max:100,value:summary.remaining,'aria-label':'Remaining quota percent',style:{display:'block',width:'100%',height:3,marginTop:6,accentColor:tone}}):null
+      mapSettings.showQuotaBar&&summary?jsx('progress',{max:100,value:summary.remaining,'aria-label':'Remaining quota percent',style:{display:'block',width:'100%',height:3,marginTop:6,accentColor:tone,'--quota-tone':tone}}):null
     ]}),
     jsxs('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:6,marginTop:10},children:[jsx('strong',{style:{fontSize:10,letterSpacing:'.08em'},children:'ACCOUNT QUOTA'}),jsx('button',{type:'button',style:button,disabled:!scope || live.isFetching || cache.isFetching,onClick:()=>{live.refetch();if(cacheEnabled)cache.refetch()},children:live.isFetching?'Loading…':'Refresh'})]}),
-    !scope ? note('Select a session. Profile-safe quota routing is unavailable.') : live.error ? note('Account limits unavailable: unsupported RPC, access denied or request failure. No remaining quota assumed.') : !live.data ? note('Loading provider account limits…') : jsxs('div',{children:[note(`${stale?'STALE · ':''}Hermes account limits · received ${new Date(live.data.receivedAt).toLocaleTimeString()}`),...(live.data.lines.length?live.data.lines.map((line,i)=>note(line,i)):[note('Provider has no reported account limits. Context usage is not account quota.')])]}),
+    !scope ? note('Select a session. Profile-safe quota routing is unavailable.') : live.error ? note('Account limits unavailable: unsupported RPC, access denied or request failure. No remaining quota assumed.') : !live.data ? note('Loading provider account limits…') : jsxs('div',{children:[note(`${stale?'STALE · ':''}Hermes account limits · received ${new Date(live.data.receivedAt).toLocaleTimeString(undefined,{hourCycle:'h23'})}`),...(live.data.lines.length?live.data.lines.map((line,i)=>note(line,i)):[note('Provider has no reported account limits. Context usage is not account quota.')])]}),
+    !cacheEnabled?note('Percentages and reset times need the installed quota cache. Enable Settings → Quota display → Use installed quota cache plugin.'):null,
     cacheEnabled ? jsxs('div',{children:[
-      cache.error ? note('Quota plugin cache unavailable. Install/enable it separately; no provider refresh is run here.') : !data ? note('Reading cached quota…') : jsxs('div',{children:[note(`${data.stale?'STALE / UNKNOWN':'Cached'} · ${data.fetchedAt?new Date(data.fetchedAt).toLocaleString():'no timestamp'}`),...data.windows.slice(0,20).map((w,i)=>{const g=quotaGlance(w,clock,cache.data?.timezone);const color=g.level==='critical'?C.red:g.level==='warning'?C.accent:g.current?C.mem:C.ash;return jsxs('div',{style:{marginTop:8,padding:10,border:`1px solid ${C.line}`,borderLeft:`3px solid ${color}`,borderRadius:7,fontSize:11},children:[jsx('div',{title:`${w.provider} · ${w.label}`,style:{color:C.ash,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',marginBottom:7},children:`${w.provider} · ${w.label}`}),jsxs('div',{'aria-label':g.title,title:g.title,style:{display:'flex',justifyContent:'space-between',gap:10,alignItems:'center',flexWrap:'wrap'},children:[jsxs('span',{style:{color},children:[jsx('strong',{style:{fontSize:18},children:g.remaining}),jsx('span',{style:{fontSize:10,color:C.ash},children:g.current?' left':' unknown'})]}),mapSettings.showQuotaReset?chip('↻',g.reset,`Reset: ${quotaWindowText(w,clock,cache.data?.timezone).reset}`):null,mapSettings.showQuotaCountdown?chip('◷',g.countdown,quotaWindowText(w,clock,cache.data?.timezone).countdown):null]}),g.current&&mapSettings.showQuotaBar?jsx('progress',{max:100,value:w.remaining,'aria-label':`${w.provider}: remaining quota`,style:{width:'100%',height:4,marginTop:7,accentColor:color}}):!g.current?note(w.stale?'Stale data; unconfirmed':'No current data'):null]},i)}),!data.windows.length?note('No quota windows for selected providers. Change Settings → Quota providers.'):null]})
+      cache.error ? note('Quota plugin cache unavailable. Install/enable it separately; no provider refresh is run here.') : !data ? note('Reading cached quota…') : jsxs('div',{children:[note(`${data.stale?'STALE / UNKNOWN':'Cached'} · ${data.fetchedAt?new Date(data.fetchedAt).toLocaleString(undefined,{hourCycle:'h23'}):'no timestamp'}`),jsx(AccountQuotaView,{data,C,settings:mapSettings,now:clock,timeZone:cache.data?.timezone}),!data.windows.length?note('No quota windows for selected providers. Change Settings → Quota providers.'):null]})
     ]}):null
   ]})
 }
@@ -342,6 +571,8 @@ function Pane({ expanded = false } = {}) {
   const scope = quotaScope(owner,id)
   const paneVisible = useValue(host.paneVisibility?.('lot-map:pane') || ALWAYS_VISIBLE)
   const [settingsOpen,setSettingsOpen]=React.useState(false)
+  const settingsButton=React.useRef(null)
+  React.useEffect(()=>{if(!settingsOpen)settingsButton.current?.focus?.()},[settingsOpen])
   const [tabVisible,setTabVisible]=React.useState(()=>typeof document==='undefined'||!document.hidden)
   const [prefersReduced,setPrefersReduced]=React.useState(()=>typeof window!=='undefined'&&!!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
   React.useEffect(()=>{if(typeof document==='undefined')return;const fn=()=>setTabVisible(!document.hidden);document.addEventListener('visibilitychange',fn);return()=>document.removeEventListener('visibilitychange',fn)},[])
@@ -373,19 +604,20 @@ function Pane({ expanded = false } = {}) {
   const total = Object.values(s.counts).reduce((a, b) => a + b, 0)
   const mono = 'SF Mono, ui-monospace, Menlo, Consolas, monospace'
   const headerCell = { fontFamily: mono, fontSize: 10, fontWeight: 600, letterSpacing: '.10em', textTransform: 'uppercase' }
+  if(settingsOpen)return jsxs('div',{className:'lot-map-ui','data-motion':motion,style:{height:'100%',minHeight:0,width:'100%',overflow:'hidden',background:C.ground,color:C.bone,fontFamily:mapSettings.fontFamily==='system'?'system-ui, sans-serif':mono,'--map-font-size':`${mapSettings.fontSize}px`,'--map-radius':`${mapSettings.cornerRadius}px`,'--map-accent':C.accent},children:[jsx('style',{children:MAP_CSS}),jsx(SettingsPanel,{C,provider,scope,visible,onClose:()=>setSettingsOpen(false)})]})
   return jsxs('div', { className:'lot-map-ui','data-motion':motion,style: {'--map-accent':C.accent,fontSize:mapSettings.fontSize,height: '100%', overflowY: 'auto', width: '100%', boxSizing: 'border-box', maxWidth: expanded ? 920 : undefined, margin: expanded ? '0 auto' : undefined, background: C.ground, color: C.bone, fontFamily:mapSettings.fontFamily==='system'?'system-ui, sans-serif':mono,'--map-font-size':`${mapSettings.fontSize}px`,'--map-radius':`${mapSettings.cornerRadius}px`, scrollbarColor: `${C.line} ${C.ground}` }, children: [
     jsxs('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '14px 17px 12px', borderBottom: `1px solid ${C.line}` }, children: [
       jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }, children: [
-        jsx('span', { style: { width: 7, height: 7, flexShrink: 0, borderRadius: '50%', background: active ? C.accent : C.dim, boxShadow: active ? `0 0 10px ${C.accent}` : 'none' }, 'aria-hidden': true }),
+        jsx('span', { className:active?'lm-live-dot':undefined,style: { width: 7, height: 7, flexShrink: 0, borderRadius: '50%', background: active ? C.accent : C.dim, boxShadow: active ? `0 0 10px ${C.accent}` : 'none' }, 'aria-hidden': true }),
         jsx('span', { style: { ...headerCell, color: C.bone, whiteSpace: 'nowrap' }, children:mapSettings.showHeaderTitle?'LOT MAP':'' }),
         jsx('span', { style: { ...headerCell, fontWeight: 400, color: C.dim, letterSpacing: '.04em', whiteSpace: 'nowrap' }, children:mapSettings.showLiveStatus?(active?'LIVE':'IDLE'):'' })
       ] }),
       jsxs('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }, children: [
         mapSettings.showExpandButton?jsx('button', { type: 'button', title: expanded ? 'Back to chat' : 'Open full map', 'aria-label': expanded ? 'Back to chat' : 'Open full map', onClick: () => host.navigate(expanded ? '/' : '/lot-map'), style: { border: `1px solid ${C.line}`, borderRadius: 6, background: C.raised, color: C.ash, padding: '4px 8px', cursor: 'pointer', fontSize: 12, lineHeight: '14px' }, children: expanded ? '↩ CHAT' : '↗' }):null,
-        jsx('button',{type:'button','aria-label':'Open settings','aria-expanded':settingsOpen,onClick:()=>setSettingsOpen(v=>!v),style:{border:`1px solid ${C.line}`,borderRadius:6,background:C.raised,color:C.ash,padding:'4px 8px',cursor:'pointer'},children:'⚙'})
+        jsx('button',{ref:settingsButton,type:'button','aria-label':'Open settings','aria-expanded':settingsOpen,onClick:()=>setSettingsOpen(v=>!v),style:{border:`1px solid ${C.line}`,borderRadius:6,background:C.raised,color:C.ash,padding:'4px 8px',cursor:'pointer'},children:'⚙'})
       ] })
     ] }),
-    settingsOpen?jsx(SettingsPanel,{C,provider,scope,visible,onClose:()=>setSettingsOpen(false)}):null,
+
     mapSettings.showQuota?jsx(QuotaPanel,{C,scope,visible}):null,
     mapSettings.showMap?jsx(MapLayer,{board,palette,motion,expanded}):null,
     jsx('style',{children:MAP_CSS}),
