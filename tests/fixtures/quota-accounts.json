@@ -1,0 +1,16 @@
+{
+  "fetched_at": "2026-12-02T12:00:00Z",
+  "providers": {
+    "anthropic": {
+      "label": "Anthropic",
+      "unavailable_reason": "Parent summary unavailable",
+      "windows": [{"label":"Summary", "used_percent":70}],
+      "accounts": [
+        {"id":"synthetic-a", "label":"Duplicate", "windows":[{"label":"Session", "used_percent":0, "reset_at":"2026-12-02T17:00:00Z"}, {"label":"Weekly", "used_percent":100, "reset_at":"2026-12-09T12:00:00Z"}]},
+        {"id":"synthetic-b", "label":"Duplicate", "unavailable_reason":"Synthetic offline"}
+      ]
+    },
+    "anthropic:synthetic-a": {"label":"Duplicate", "windows":[{"label":"Session", "used_percent":0, "reset_at":"2026-12-02T17:00:00Z"}, {"label":"Weekly", "used_percent":100, "reset_at":"2026-12-09T12:00:00Z"}]},
+    "codex:synthetic-c": {"label":"Duplicate", "windows":[{"label":"Other", "used_percent":25}]}
+  }
+}

@@ -35,27 +35,80 @@ function filterQuotaProviders(data, hidden=[], shown=null) {
  const excluded=new Set(hidden)
  return {...data,providers:Object.fromEntries(Object.entries(data.providers||{}).filter(([id])=>Array.isArray(shown)?shown.includes(id):!excluded.has(id)))}
 }
+// Cache dates must be real, timezone-qualified ISO dates, not Date.parse coercions.
+function quotaTimestamp(value) {
+  if (typeof value !== 'string') return NaN
+  const match = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value)
+  if (!match) return NaN
+  const time = /T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(value)
+  if (!time || Number(time[1])>23 || Number(time[2])>59 || Number(time[3]||0)>59) return NaN
+  const [, year, month, day] = match
+  const calendar = new Date(`${year}-${month}-${day}T00:00:00Z`)
+  if (calendar.getUTCFullYear() !== Number(year) || calendar.getUTCMonth() + 1 !== Number(month) || calendar.getUTCDate() !== Number(day)) return NaN
+  return Date.parse(value)
+}
+function filterQuotaAccounts(data, selected = null) {
+  if (!data || typeof data !== 'object' || !Array.isArray(selected)) return data
+  const keys = new Set(selected)
+  const accounts = (data.accounts || []).filter(account => keys.has(account.key))
+  return {...data, accounts, windows: accounts.flatMap(account => account.windows)}
+}
 function structuredQuota(data, now = Date.now(), thresholds = quotaThresholds()) {
-  const fetched = Date.parse(data?.fetched_at)
-  const stale = !Number.isFinite(fetched) || now - fetched > 30 * 60_000 || fetched > now + 60_000
-  const windows = []
-  for (const [id, provider] of Object.entries(data?.providers || {}).slice(0, 30)) {
-    if (!provider || typeof provider !== 'object') continue
-    const accounts = Array.isArray(provider?.accounts) ? provider.accounts : [provider]
-    for (const record of accounts.slice(0, 20)) {
-      if (!record || typeof record !== 'object') continue
-      for (const w of (Array.isArray(record?.windows) ? record.windows : []).slice(0, 20)) {
-        if (!w || typeof w !== 'object') continue
-        const reset = Date.parse(w.reset_at), expired = Number.isFinite(reset) && reset <= now
-        const used = finiteQuota(w.used_percent) && w.used_percent >= 0 && w.used_percent <= 100 ? w.used_percent : null
-        const unavailable = !!record.unavailable_reason || !!provider.unavailable_reason
-        windows.push({ provider: String(`${provider.label || id}${record !== provider ? ` · ${record?.label || 'Account'}` : ''}`).slice(0,120), label: String(w.label || 'Window').slice(0,80), used, remaining: used === null ? null : 100 - used, reset: Number.isFinite(reset) ? reset : null, stale: stale || expired || unavailable,
-          level: stale || expired || unavailable || used === null ? 'unknown' : used >= thresholds.critical ? 'critical' : used >= thresholds.warn ? 'warning' : 'normal' })
-      }
-      if (record?.unavailable_reason || provider?.unavailable_reason) windows.push({provider:String(`${provider.label || id}${record !== provider ? ` · ${record?.label || 'Account'}` : ''}`).slice(0,120),label:'Unavailable',used:null,remaining:null,reset:null,stale:true,level:'unknown'})
+  const fetched = quotaTimestamp(data?.fetched_at)
+  const outOfDate = timestamp => !Number.isFinite(timestamp) || now - timestamp > 30 * 60_000 || timestamp > now + 60_000
+  const stale = outOfDate(fetched)
+  const recordStale = record => record && Object.hasOwn(record, 'fetched_at') && outOfDate(quotaTimestamp(record.fetched_at))
+  const entries = Object.entries(data?.providers || {}).slice(0, 100)
+  const records = [], byKey = new Map()
+  const sourceId = record => [record?.account_id, record?.accountId, record?.id, record?.key].find(v => (typeof v === 'string' && v.length) || finiteQuota(v))
+  const text = (value, fallback) => typeof value === 'string' && value ? value.slice(0, 120) : fallback
+  for (const [id, provider] of entries) {
+    if (!provider || typeof provider !== 'object' || Array.isArray(provider)) continue
+    const providerId = typeof provider.provider_id === 'string' && provider.provider_id ? provider.provider_id : id.split(':')[0]
+    const parent = entries.find(([key]) => key === providerId)?.[1]
+    const providerLabel = text(parent?.label, providerId)
+    const children = Array.isArray(provider.accounts) ? provider.accounts : null
+    if (children?.length) {
+      children.slice(0, 20).forEach((record, index) => {
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return
+        const identity = sourceId(record)
+        records.push({key: `${providerId}:${identity ?? `account-${index + 1}`}`, providerId, providerLabel: text(provider.label, providerId), label: text(record.label, 'Account'), record, parent: provider, nested: true, identityVerified: identity !== undefined})
+      })
+    } else {
+      const identity = sourceId(provider)
+      const key = id.includes(':') ? id : identity !== undefined ? `${providerId}:${identity}` : id
+      records.push({key, providerId, providerLabel: id === providerId ? text(provider.label, providerId) : providerLabel, label: text(provider.account_label || provider.label, providerId), record: provider, parent: null, nested: false, identityVerified: true})
     }
   }
-  return { fetchedAt: Number.isFinite(fetched) ? fetched : null, stale, windows }
+  // A provider-level summary is not an additional account when child records exist.
+  for (const item of records) {
+    if (item.key === item.providerId && records.some(other => other.providerId === item.providerId && other.key !== item.key)) continue
+    // Nested and flattened snapshots of one source account are alternatives, not sums.
+    if (!byKey.has(item.key) || item.nested) byKey.set(item.key, item)
+  }
+  const accounts = []
+  for (const item of byKey.values()) {
+    const {key, providerId, providerLabel, label, record, parent} = item
+    const provider = item.nested ? `${providerLabel} · ${label}`.slice(0,120) : text(record.label, providerId)
+    const unavailable = !!record.unavailable_reason
+    const accountStale = stale || !!recordStale(parent) || !!recordStale(record) || unavailable
+    const windows = []
+    for (const w of (Array.isArray(record.windows) ? record.windows : []).slice(0, 20)) {
+      if (!w || typeof w !== 'object' || Array.isArray(w)) continue
+      const reset = quotaTimestamp(w.reset_at), expired = Number.isFinite(reset) && reset <= now
+      const invalidReset = w.reset_at !== undefined && w.reset_at !== null && !Number.isFinite(reset)
+      const used = finiteQuota(w.used_percent) && w.used_percent >= 0 && w.used_percent <= 100 ? w.used_percent : null
+      const windowLabel = text(w.label, 'Window').slice(0,80)
+      const kindText = String(w.kind || w.type || w.id || windowLabel).toLowerCase().replace(/[_-]+/g, ' ')
+      const kind = /\bsession\b|\b(?:5|five)\s*(?:h|hours?)\b/.test(kindText) ? 'session' : /\bweek(?:ly)?\b|\b(?:7|seven)\s*(?:d|days?)\b/.test(kindText) ? 'weekly' : 'other'
+      const windowStale = accountStale || expired || invalidReset || !!recordStale(w) || !!w.unavailable_reason
+      windows.push({accountKey: key, providerId, accountLabel: label, kind, provider, label: windowLabel, used, remaining: used === null ? null : 100 - used, reset: Number.isFinite(reset) ? reset : null, stale: windowStale,
+        level: windowStale || used === null ? 'unknown' : used >= thresholds.critical ? 'critical' : used >= thresholds.warn ? 'warning' : 'normal'})
+    }
+    if (unavailable) windows.push({accountKey:key, providerId, accountLabel:label, kind:'other', provider, label:'Unavailable', used:null, remaining:null, reset:null, stale:true, level:'unknown'})
+    accounts.push({key, providerId, label, providerLabel, identityVerified:item.identityVerified, windows, stale: accountStale || !windows.length, hasStaleWindows: windows.some(w => w.stale)})
+  }
+  return { fetchedAt: Number.isFinite(fetched) ? fetched : null, stale, windows: accounts.flatMap(account => account.windows), accounts }
 }
 function quotaResetInfo(reset, now = Date.now(), timeZone) {
   if (typeof reset !== 'number' || !Number.isFinite(reset)) return { at: 'Reset time not reported', countdown: 'Countdown unavailable', expired: false }

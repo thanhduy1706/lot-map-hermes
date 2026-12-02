@@ -16,4 +16,7 @@ assert.equal(w({remaining:100,reset:null,stale:false},now).allowance,'100.0% / 1
 assert.match(w({remaining:50,reset:now+60000,stale:true},now).allowance,/unconfirmed/)
 assert.match(w({remaining:50,reset:now-1,stale:false},now).allowance,/unconfirmed/)
 assert.notEqual(r(now+120000,now).countdown,r(now+120000,now+60000).countdown)
+assert.match(r(Date.parse('2026-11-01T05:30:00Z'),Date.parse('2026-11-01T05:00:00Z'),'America/New_York').at,/01:30/)
+assert.match(r(Date.parse('2026-11-01T06:30:00Z'),Date.parse('2026-11-01T06:00:00Z'),'America/New_York').at,/01:30/)
+assert.ok(!/AM|PM/.test(r(now+7500000,now,'Asia/Bangkok').at))
 console.log('PASS: remaining percent, timezone/reset clock, countdown, zero/full, expired/stale/missing')
