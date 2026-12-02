@@ -4,6 +4,8 @@ An independent community port of [alexeyw/lot-map](https://github.com/alexeyw/lo
 
 ![Synthetic demonstration, not a real conversation](docs/preview.png)
 
+![Settings with an isolated live demo preview](docs/settings-preview.png)
+
 ## Features
 - Desktop side pane, full-page map, sidebar navigation and **Open Lot Map** command.
 - Original circular stations, tool paths, motion, error markers and recent activity.
@@ -31,7 +33,14 @@ Open **Settings** to control individual sections and elements. The Settings butt
 
 All plugin-authored interface labels, tooltips and states are English. Provider-supplied account-limit text is displayed as returned by Hermes, not translated or reinterpreted.
 
-## Practical monitoring (0.2.0)
+## Account quota and Settings preview (0.3.0)
+- One quota card per **source account identity**, with separate **Session**, **Weekly** and other reported windows. Duplicate account display names do not merge identities. Nested accounts without a stable source ID are marked unverified and cannot be saved in a custom account selection; positional records are not treated as persistent account identity. Parent provider summaries are not substituted for an explicitly identified account.
+- Choose **Account cards**, **Compact** or **Comparison** under Settings → Quota layout. Search accounts, filter window/status and sort by name, remaining allowance or next reset. Custom provider and account allowlists apply to the summary and details. Privacy mode hides account labels in plugin-authored quota views; native provider text may still contain account information.
+- Reset clocks always use **24-hour time**. Dates appear when reset is not today; hover/accessibility text gives full date/timezone. Stale, invalid and past-reset data are unconfirmed, never an assumed new quota. The top summary is an explicitly cross-window overview, not proof of which account is active.
+- Settings now occupies the plugin pane instead of layering over its content. Header/Close remain reachable while controls scroll independently. Wide panes show controls and demo preview together; narrow panes use **Controls / Preview** tabs. Settings save immediately and synchronize across mounted views in this window.
+- Search settings and reset Appearance, Quota or Visibility groups independently. Preview uses visibly labelled synthetic accounts, never a live account snapshot; account selections are not applied to demo identities. Reset-all preserves neither old display settings nor quota cache opt-in; it returns to safe defaults.
+
+## Practical monitoring (0.3.0)
 - **Account quota**: native `session.account_usage` for the focused session's exact connection/profile; unmodified provider limit text, received time, manual refresh and five-minute refresh while visible. Unknown/unsupported/denied responses never become zero quota.
 - **Optional structured quota**: enable the installed `quota` plugin cache integration. Reads `quota status --json --cached` through Hermes `cli.exec` for that exact profile every 60 seconds while visible. It does not install the plugin or run provider refresh. Shows used/remaining percentage, reported resets, cache age and configurable 80%/95% warnings. Cache older than 30 minutes or a passed reset is unconfirmed, not an assurance of availability. Cached profiles may include multiple accounts; they are not assumed to be the active model account.
 - **Session usage**: Hermes-reported input/output token totals, estimated cost (not an invoice), separate context-pressure warning. No billing rates are guessed.
@@ -40,12 +49,20 @@ All plugin-authored interface labels, tooltips and states are English. Provider-
 - TUI adds recent completion/failure and long/unmatched-start counters. It deliberately does not claim account quota without a trusted TUI source.
 
 ## Status and requirements
-Community preview **0.2.0**. The catalog submission may still pin 0.1.0. Requires Hermes **0.23.3 or later** with the Desktop Plugin SDK; the optional widget requires the Ink TUI widget SDK. Python runtime uses only the standard library. No npm install or build step for users.
+Community preview **0.3.0**. Hermes currently lists the reviewed 0.2.0 pin; 0.3.0 requires a separate catalog review. Requires Hermes **0.23.3 or later** with the Desktop Plugin SDK; the optional widget requires the Ink TUI widget SDK. Python runtime uses only the standard library. No npm install or build step for users.
 
 The original upstream plugin targets Claude Code. This port does **not** reproduce Claude hooks, all upstream options, per-station token accounting or terminal image protocols. Desktop starts collecting on load and follows the focused runtime session. TUI shows the latest session in its profile's local event file, not necessarily the focused Desktop chat. A tool blocked before execution may show an unmatched start if Hermes does not emit completion.
 
 ## Install
-This project is **not listed in the Hermes catalog yet**. Install from the public community repository:
+The reviewed catalog version can be installed by name:
+
+```sh
+hermes plugins install lot-map --enable
+hermes plugins update lot-map
+```
+
+Catalog updates use maintainer-reviewed immutable commits; `update` does not bypass review. To install a reviewed source commit directly before catalog approval, use the repository source with `--ref` set to its full SHA. Installing by repository without a ref follows that repository rather than claiming catalog approval:
+
 
 ```sh
 hermes plugins install thanhduy1706/lot-map-hermes --enable
@@ -74,7 +91,7 @@ The widget remover refuses to delete files without this package's ownership mark
 
 ## Privacy and behavior disclosure
 - No telemetry, direct provider requests, credential access or self-updater. Native account-limit requests may cause **Hermes** to contact the provider using its own approved credential flow. Optional cached quota uses the public `cli.exec` RPC to run the fixed Hermes quota read command; no arbitrary shell or refresh command is constructed. These additions change the no-network/no-subprocess disclosure of 0.1.0.
-- Desktop subscribes only through the public SDK; transient tool names/timing/status and runtime session IDs stay in renderer memory (up to 24 sessions, 80 recent rows each). It displays the host's current model and context percentage when available. Theme, quota-cache opt-in and warning thresholds are stored in plugin-scoped storage. Quota responses stay in a connection/profile/session-keyed React Query memory cache (no persistent quota snapshots); unload cancels/removes plugin queries. Account limit text may include provider account labels; do not share screenshots without checking them.
+- Desktop subscribes only through the public SDK; transient tool names/timing/status and runtime session IDs stay in renderer memory (up to 24 sessions, 80 recent rows each). It displays the host's current model and context percentage when available. Theme, UI preferences, quota-cache opt-in, warning thresholds and selected provider/account source IDs are stored in plugin-scoped settings. Account IDs are not credentials, but can still identify accounts; hiding labels is display privacy, not anonymization. Quota responses stay in a connection/profile/session-keyed React Query memory cache (no persistent quota snapshots); unload cancels/removes plugin queries. Account limit text may include provider account labels; do not share screenshots without checking them.
 - The Python observer receives hook arguments/results from Hermes, but never persists their contents. It inspects structural result markers for failures; arguments are ignored.
 - TUI appearance settings are stored in `<HERMES_HOME>/lot-map/tui-settings.json`; no credentials are written. TUI metadata is stored at `<HERMES_HOME>/lot-map/events.jsonl`: timestamp, tool name, lifecycle kind, failure flag, and truncated SHA-256 session/call identifiers. Hashes are correlation IDs, **not** a guarantee of anonymity. Rotation keeps approximately 512 KB (it can exceed that by one row). Retention is size-based, not age-based.
 - The TUI reads only that file, polling once a second. No prompts, commands, file paths, URLs, raw tool arguments/results or credentials are intentionally stored. Tool names themselves can reveal which integrations you use. Do not share your event file.
@@ -86,23 +103,19 @@ The widget remover refuses to delete files without this package's ownership mark
 python scripts/build.py
 node --check desktop/plugin.js
 node --check tui/lot-map.mjs
-node tests/smoke.mjs
-node tests/quota.mjs
-node tests/quota-reset.mjs
-node tests/quota-glance.mjs
-node tests/quota-providers.mjs
-node tests/customize.mjs
-node tests/quota-view.mjs
-node tests/insights.mjs
-node tests/themes.mjs
-node tests/settings.mjs
-node tests/motion.mjs
-node tests/ui-state.mjs
-node tests/tui-layout.mjs
+node scripts/test.mjs
 python -m unittest discover -s tests -p 'test_*.py'
 hermes plugins validate . --install-deps
 ```
 The build is offline and combines readable renderer bundles with adapters. See [NOTICE.md](NOTICE.md) for source provenance and renderer regeneration. Tests use synthetic events, temporary profile directories and mocked SDKs; they are not a claim of live cross-platform UI certification. The README image is generated from synthetic data and explicitly labelled.
+
+### Actual-component browser harness
+The optional developer harness reuses the installed Hermes project's React, React Query and esbuild packages; it adds no runtime dependency. Set `LOT_MAP_HERMES_PACKAGE` to that checkout's `apps/desktop/package.json`, then run:
+
+```sh
+node tests/browser/build.mjs /absolute/scratch/lot-map-browser
+```
+Serve the generated directory on localhost and open `index.html` in an isolated browser. Bring the test tab to the foreground (hidden tabs intentionally pause requests), then run `await runLotMapChecks()` in its console for the reusable real-React interaction checks. It mounts the shipped `desktop/plugin.js` against synthetic public-SDK fixtures and actual React Query. No auth-store access or live-provider calls are performed. Use `?wide` for the page view. Browser checks are separate from Node mocks and do not certify every live host/platform.
 
 ## License
 MIT. Upstream copyright and license retained in [LICENSE.upstream](LICENSE.upstream); attribution and pinned source in [NOTICE.md](NOTICE.md).
