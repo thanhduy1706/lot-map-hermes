@@ -44,7 +44,7 @@ let C = {ground:'#0a0c11', bone:'#ebe6dc', ash:'#9ba1ab', dim:'#6b7280', accent:
 const IDS = {You:'you',Model:'model',Memory:'memory',Files:'files',Shell:'shell',Network:'web',Browser:'browser',Agents:'agents',Skills:'skills',Hooks:'hooks'}
 function station(name) {
   const n = String(name || '').toLowerCase()
-  if (/memory|recall|remember|slm_|vibo/.test(n)) return 'memory'
+  if (/memory|recall|remember|slm_|vibo|honcho|mem0|hindsight|mnemosyne|byterover|supermemory/.test(n)) return 'memory'
   if (/browser|computer.use|desktop_preview|drive_preview|screenshot|vision/.test(n)) return 'browser'
   if (/delegate|agent|cron|process_manage|todo_list|plan_mode/.test(n)) return 'agents'
   if (/skill|plugin|catalog|connector|tool_search|tool_describe/.test(n)) return 'skills'

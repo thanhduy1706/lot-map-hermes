@@ -11,7 +11,7 @@ const emit = () => { for (const fn of listeners) fn() }
 const IDS = { You: 'you', Model: 'model', Memory: 'memory', Files: 'files', Shell: 'shell', Network: 'web', Browser: 'browser', Agents: 'agents', Skills: 'skills', Hooks: 'hooks' }
 function classify(name) {
   const n = String(name || '').toLowerCase()
-  if (/memory|recall|remember|slm_|vibo/.test(n)) return 'Memory'
+  if (/memory|recall|remember|slm_|vibo|honcho|mem0|hindsight|mnemosyne|byterover|supermemory/.test(n)) return 'Memory'
   if (/browser|computer.use|desktop_preview|drive_preview|screenshot|vision/.test(n)) return 'Browser'
   if (/delegate|agent|cron|process_manage|todo_list|plan_mode/.test(n)) return 'Agents'
   if (/skill|plugin|catalog|connector|tool_search|tool_describe/.test(n)) return 'Skills'
